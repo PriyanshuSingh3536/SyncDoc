@@ -1,0 +1,23 @@
+﻿{
+    "include":  [
+                    "src/**/*.ts"
+                ],
+    "exclude":  [
+                    "node_modules",
+                    "dist",
+                    "tests"
+                ],
+    "compilerOptions":  {
+                            "forceConsistentCasingInFileNames":  true,
+                            "outDir":  "dist",
+                            "moduleResolution":  "NodeNext",
+                            "declaration":  true,
+                            "strict":  true,
+                            "target":  "ES2022",
+                            "esModuleInterop":  true,
+                            "skipLibCheck":  true,
+                            "module":  "NodeNext",
+                            "rootDir":  "src",
+                            "sourceMap":  true
+                        }
+}
