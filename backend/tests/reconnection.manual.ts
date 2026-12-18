@@ -42,29 +42,33 @@ function waitForCondition(
 function createClient(name: string) {
   const doc = new Y.Doc();
   let socket: WebSocket;
+  let handleDocumentUpdate: (
+  update: Uint8Array,
+  origin: unknown
+) => void;
 
   function connect(): Promise<WebSocket> {
     socket = new WebSocket(serverUrl);
 
+    handleDocumentUpdate = (
+  update: Uint8Array,
+  origin: unknown
+) => {
+  if (
+    origin === socket ||
+    socket.readyState !== WebSocket.OPEN
+  ) {
+    return;
+  }
+
+  const encoder = encoding.createEncoder();
+  encoding.writeVarUint(encoder, 0);
+  syncProtocol.writeUpdate(encoder, update);
+
+  socket.send(Buffer.from(encoding.toUint8Array(encoder)));
+};
+
     doc.on("update", handleDocumentUpdate);
-
-    function handleDocumentUpdate(
-      update: Uint8Array,
-      origin: unknown
-    ) {
-      if (
-        origin === socket ||
-        socket.readyState !== WebSocket.OPEN
-      ) {
-        return;
-      }
-
-      const encoder = encoding.createEncoder();
-      encoding.writeVarUint(encoder, 0);
-      syncProtocol.writeUpdate(encoder, update);
-
-      socket.send(Buffer.from(encoding.toUint8Array(encoder)));
-    }
 
     socket.on("open", () => {
       console.log(`${name} connected`);
@@ -110,7 +114,7 @@ function createClient(name: string) {
     doc,
     connect,
     close: async () => {
-      doc.off("update", handleDocumentUpdatePlaceholder);
+      doc.off("update", handleDocumentUpdate);
       if (socket && socket.readyState !== WebSocket.CLOSED) {
         await new Promise<void>((resolve) => {
           socket.once("close", () => resolve());
@@ -121,9 +125,6 @@ function createClient(name: string) {
     destroy: () => doc.destroy(),
   };
 }
-
-// Placeholder for cleanup; document is destroyed at test end.
-function handleDocumentUpdatePlaceholder() {}
 
 async function runTest() {
   const client1 = createClient("Client 1");
@@ -169,6 +170,11 @@ async function runTest() {
     console.log("PASS: Both clients have identical documents.");
     console.log("ALL RECONNECTION TESTS PASSED.");
   } finally {
+    await Promise.all([
+      client1.close(),
+      client2.close(),
+    ]);
+
     client1.doc.destroy();
     client2.doc.destroy();
   }
