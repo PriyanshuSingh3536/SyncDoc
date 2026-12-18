@@ -94,4 +94,78 @@ describe("Yjs CRDT Conflict Resolution", () => {
       client2.destroy();
     }
   });
+      it("should resolve concurrent edits across 10 clients", () => {
+    const TOTAL_CLIENTS = 10;
+    const initialDoc = new Y.Doc();
+
+    initialDoc.getText("content").insert(0, "BASE");
+
+    const initialUpdate = Y.encodeStateAsUpdate(initialDoc);
+    const initialStateVector = Y.encodeStateVector(initialDoc);
+
+    const clients = Array.from(
+      { length: TOTAL_CLIENTS },
+      () => {
+        const doc = new Y.Doc();
+        Y.applyUpdate(doc, initialUpdate);
+        return doc;
+      }
+    );
+
+    try {
+      // All ten clients independently insert at the same position.
+      clients.forEach((doc, index) => {
+        doc.getText("content").insert(2, `[User${index + 1}]`);
+      });
+
+      // Collect only the updates created by individual clients.
+      const updates = clients.map((doc) =>
+        Y.encodeStateAsUpdate(doc, initialStateVector)
+      );
+
+      // Deliver updates in different orders to each client.
+      clients.forEach((doc, clientIndex) => {
+        const orderedUpdates = [
+          ...updates.slice(clientIndex),
+          ...updates.slice(0, clientIndex),
+        ];
+
+        orderedUpdates.forEach((update) => {
+          Y.applyUpdate(doc, update);
+        });
+      });
+
+      const finalDocuments = clients.map((doc) =>
+        doc.getText("content").toString()
+      );
+
+      const firstDocument = finalDocuments[0];
+
+      // Every client must reach the same final document.
+      expect(
+        finalDocuments.every((content) => content === firstDocument)
+      ).toBe(true);
+
+      // All ten concurrent insertions must be preserved.
+      for (let index = 1; index <= TOTAL_CLIENTS; index++) {
+        expect(firstDocument).toContain(`[User${index}]`);
+      }
+
+      // Original document content must also remain.
+      expect(firstDocument.startsWith("BA")).toBe(true);
+      expect(firstDocument.endsWith("SE")).toBe(true);
+
+      // Reapplying updates must not duplicate content.
+      updates.forEach((update) => {
+        Y.applyUpdate(clients[0], update);
+      });
+
+      expect(clients[0].getText("content").toString()).toBe(
+        firstDocument
+      );
+    } finally {
+      clients.forEach((doc) => doc.destroy());
+      initialDoc.destroy();
+    }
+  });
 });
