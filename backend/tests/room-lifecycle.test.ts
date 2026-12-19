@@ -40,9 +40,9 @@ function waitForCondition(
   });
 }
 
-function createClient() {
+function createClient(documentId = "room-lifecycle-test") {
   const doc = new Y.Doc();
-  const socket = new WebSocket(serverUrl);
+  const socket = new WebSocket(`${serverUrl}/${documentId}`);
 
   doc.on("update", (update, origin) => {
     if (origin === socket || socket.readyState !== WebSocket.OPEN) {
@@ -117,7 +117,7 @@ beforeAll(async () => {
     throw new Error("Could not determine test server port.");
   }
 
-  serverUrl = `ws://127.0.0.1:${address.port}/sync/room-lifecycle-test`;
+  serverUrl = `ws://127.0.0.1:${address.port}/sync`;
 });
 
 afterAll(async () => {
@@ -177,6 +177,52 @@ describe("WebSocket document room lifecycle", () => {
       }
 
       throw error;
+    }
+  });
+
+  it("should isolate data between different document rooms", async () => {
+    const clientA = createClient("document-isolation-A");
+    const clientB = createClient("document-isolation-B");
+
+    try {
+      await Promise.all([
+        new Promise<void>((resolve, reject) => {
+          clientA.socket.once("open", resolve);
+          clientA.socket.once("error", reject);
+        }),
+        new Promise<void>((resolve, reject) => {
+          clientB.socket.once("open", resolve);
+          clientB.socket.once("error", reject);
+        })
+      ]);
+
+      clientA.doc.getText("content").insert(0, "Document A Content");
+
+      await wait(200);
+
+      expect(clientA.doc.getText("content").toString())
+        .toBe("Document A Content");
+
+      expect(clientB.doc.getText("content").toString())
+        .toBe("");
+
+      clientB.doc.getText("content").insert(0, "Document B Content");
+
+      await wait(200);
+
+      expect(clientB.doc.getText("content").toString())
+        .toBe("Document B Content");
+
+      expect(clientA.doc.getText("content").toString())
+        .toBe("Document A Content");
+    } finally {
+      await Promise.all([
+        closeClient(clientA.socket),
+        closeClient(clientB.socket)
+      ]);
+
+      clientA.doc.destroy();
+      clientB.doc.destroy();
     }
   });
 });
