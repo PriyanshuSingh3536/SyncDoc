@@ -316,15 +316,19 @@ export function attachSynchronization(server: Server): void {
         if (userId) {
           room.users.delete(ws);
 
-          const releasedBlocks = room.locks.releaseUserLocks(userId);
+          const hasActiveSession = Array.from(room.users.values()).includes(userId);
 
-          for (const blockId of releasedBlocks) {
-            broadcast(room, {
-              type: "block-unlocked",
-              blockId,
-              userId,
-              reason: "user-disconnected",
-            });
+          if (!hasActiveSession) {
+            const releasedBlocks = room.locks.releaseUserLocks(userId);
+
+            for (const blockId of releasedBlocks) {
+              broadcast(room, {
+                type: "block-unlocked",
+                blockId,
+                userId,
+                reason: "user-disconnected",
+              });
+            }
           }
         }
       });
