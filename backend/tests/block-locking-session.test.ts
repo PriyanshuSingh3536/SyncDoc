@@ -171,4 +171,56 @@ describe("WebSocket multi-session block locking", () => {
       ]);
     }
   });
+
+  it("should release user locks when the final session disconnects", async () => {
+    const owner = new WebSocket(serverUrl);
+    const observer = new WebSocket(serverUrl);
+
+    try {
+      await Promise.all([
+        waitForOpen(owner),
+        waitForOpen(observer),
+      ]);
+
+      await Promise.all([
+        register(owner, "final-session-owner"),
+        register(observer, "observer-user"),
+      ]);
+
+      const lockNotification = waitForMessage(
+        observer,
+        (message) =>
+          message.type === "block-locked" &&
+          message.lock?.blockId === "final-session-block"
+      );
+
+      owner.send(JSON.stringify({
+        type: "lock",
+        blockId: "final-session-block",
+      }));
+
+      const initialLock = await lockNotification;
+
+      expect(initialLock.lock.userId).toBe("final-session-owner");
+
+      const unlockNotification = waitForMessage(
+        observer,
+        (message) =>
+          message.type === "block-unlocked" &&
+          message.blockId === "final-session-block"
+      );
+
+      await closeClient(owner);
+
+      const unlockEvent = await unlockNotification;
+
+      expect(unlockEvent.userId).toBe("final-session-owner");
+      expect(unlockEvent.reason).toBe("user-disconnected");
+    } finally {
+      await Promise.all([
+        closeClient(owner),
+        closeClient(observer),
+      ]);
+    }
+  });
 });
