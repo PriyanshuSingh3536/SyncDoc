@@ -1,4 +1,4 @@
-
+import * as awarenessProtocol from "y-protocols/awareness";
 import * as Y from "yjs";
 import * as encoding from "lib0/encoding";
 import * as decoding from "lib0/decoding";
@@ -12,9 +12,11 @@ import { BlockLockingService } from "./block-locking.service.js";
 
 interface DocumentRoom {
   doc: Y.Doc;
+  awareness: awarenessProtocol.Awareness;
   clients: Set<WebSocket>;
   locks: BlockLockingService;
   users: Map<WebSocket, string>;
+  awarenessClients: Map<WebSocket, Set<number>>;
 }
 
 const rooms = new Map<string, DocumentRoom>();
@@ -44,14 +46,17 @@ function getDocumentRoom(documentId: string): DocumentRoom {
 
   if (!room) {
     const doc = new Y.Doc();
-    const clients = new Set<WebSocket>();
-
+const awareness = new awarenessProtocol.Awareness(doc);
+const clients = new Set<WebSocket>();
+    const awarenessClients = new Map<WebSocket, Set<number>>();
     room = {
-      doc,
-      clients,
-      locks: new BlockLockingService(),
-      users: new Map(),
-    };
+  doc,
+  awareness,
+  clients,
+  locks: new BlockLockingService(),
+  users: new Map(),
+  awarenessClients,
+};
 
     rooms.set(documentId, room);
 
@@ -68,6 +73,49 @@ function getDocumentRoom(documentId: string): DocumentRoom {
           client !== origin &&
           client.readyState === WebSocket.OPEN
         ) {
+          client.send(message);
+        }
+      }
+    });
+
+    awareness.on("update", ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) => {
+      const changedClients = [...added, ...updated, ...removed];
+      if (origin instanceof WebSocket) {
+  let ownedClients = awarenessClients.get(origin);
+
+  if (!ownedClients) {
+    ownedClients = new Set<number>();
+    awarenessClients.set(origin, ownedClients);
+  }
+
+  for (const clientId of [...added, ...updated]) {
+    ownedClients.add(clientId);
+  }
+
+  for (const clientId of removed) {
+    ownedClients.delete(clientId);
+  }
+
+  if (ownedClients.size === 0) {
+    awarenessClients.delete(origin);
+  }
+}
+      if (changedClients.length === 0) {
+        return;
+      }
+
+      const update = awarenessProtocol.encodeAwarenessUpdate(
+        awareness,
+        changedClients,
+      );
+
+      const message = JSON.stringify({
+        type: "awareness",
+        update: Buffer.from(update).toString("base64"),
+      });
+
+      for (const client of clients) {
+        if (client !== origin && client.readyState === WebSocket.OPEN) {
           client.send(message);
         }
       }
@@ -215,6 +263,13 @@ export function attachSynchronization(server: Server): void {
 
       room.clients.add(ws);
 
+      const existingAwarenessClients = Array.from(room.awareness.getStates().keys());
+
+      if (existingAwarenessClients.length > 0) {
+        const awarenessUpdate = awarenessProtocol.encodeAwarenessUpdate(room.awareness, existingAwarenessClients);
+        ws.send(JSON.stringify({ type: "awareness", update: Buffer.from(awarenessUpdate).toString("base64") }));
+      }
+
       sendSyncStep1(ws, room.doc);
 
       ws.on("message", (data, isBinary) => {
@@ -245,6 +300,38 @@ export function attachSynchronization(server: Server): void {
 
           const payload = message as Record<string, unknown>;
 
+          if (payload.type === "awareness") {
+            if (!room.users.has(ws)) {
+              ws.send(JSON.stringify({
+                type: "error",
+                message: "Register before sending awareness updates.",
+              }));
+              return;
+            }
+
+            if (
+              typeof payload.update !== "string" ||
+              payload.update.length === 0 ||
+              payload.update.length > 1400000 ||
+              !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(payload.update)
+            ) {
+              ws.send(JSON.stringify({
+                type: "error",
+                message: "Invalid awareness update.",
+              }));
+              return;
+            }
+
+            const update = Buffer.from(payload.update, "base64");
+
+            awarenessProtocol.applyAwarenessUpdate(
+              room.awareness,
+              new Uint8Array(update),
+              ws,
+            );
+
+            return;
+          }
           if (payload.type === "register") {
             if (
               typeof payload.userId !== "string" ||
@@ -311,6 +398,18 @@ export function attachSynchronization(server: Server): void {
       ws.on("close", () => {
         room.clients.delete(ws);
 
+        const ownedClients = room.awarenessClients.get(ws);
+
+        if (ownedClients && ownedClients.size > 0) {
+          awarenessProtocol.removeAwarenessStates(
+            room.awareness,
+            Array.from(ownedClients),
+            ws,
+          );
+        }
+
+        room.awarenessClients.delete(ws);
+
         const userId = room.users.get(ws);
 
         if (userId) {
@@ -335,3 +434,10 @@ export function attachSynchronization(server: Server): void {
     });
   });
 }
+
+
+
+
+
+
+
