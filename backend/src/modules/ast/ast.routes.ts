@@ -1,4 +1,3 @@
-
 import { Router } from "express";
 import {
   createASTDocument,
@@ -6,13 +5,28 @@ import {
   updateASTDocument,
   deleteASTDocument,
 } from "./services/ast-document.service.js";
+import {
+  createASTDocumentSchema,
+  updateASTDocumentSchema,
+} from "./ast.validation.js";
 
 const router = Router();
 
-// Create a new document.
+// Create a new document with request validation.
 router.post("/", async (req, res) => {
+  const validation = createASTDocumentSchema.safeParse(req.body);
+
+  if (!validation.success) {
+    res.status(400).json({
+      success: false,
+      message: "Invalid document data",
+      errors: validation.error.issues,
+    });
+    return;
+  }
+
   try {
-    const document = await createASTDocument(req.body);
+    const document = await createASTDocument(validation.data);
 
     res.status(201).json({
       success: true,
@@ -53,12 +67,23 @@ router.get("/:documentId", async (req, res) => {
   }
 });
 
-// Update a document.
+// Update a document with request validation.
 router.put("/:documentId", async (req, res) => {
+  const validation = updateASTDocumentSchema.safeParse(req.body);
+
+  if (!validation.success) {
+    res.status(400).json({
+      success: false,
+      message: "Invalid document update data",
+      errors: validation.error.issues,
+    });
+    return;
+  }
+
   try {
     const document = await updateASTDocument(
       req.params.documentId,
-      req.body
+      validation.data
     );
 
     res.status(200).json({
