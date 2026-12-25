@@ -50,17 +50,17 @@ async function register(
     (message) => message.type === "registered"
   );
 
+  const lockState = waitForMessage(
+    ws,
+    (message) => message.type === "lock-state"
+  );
+
   ws.send(JSON.stringify({
     type: "register",
     userId,
   }));
 
-  await registered;
-
-  await waitForMessage(
-    ws,
-    (message) => message.type === "lock-state"
-  );
+  await Promise.all([registered, lockState]);
 }
 
 async function runTest(): Promise<void> {

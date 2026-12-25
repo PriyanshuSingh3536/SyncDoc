@@ -109,4 +109,51 @@ describe("AST Document Schema", () => {
       "Text is required for paragraph nodes"
     );
   });
+  it("should reject duplicate block IDs in the pre-save hook", async () => {
+    const document = new ASTDocumentModel({
+      documentId: "doc-presave-001",
+      title: "Pre-save Duplicate Test",
+      nodes: [
+        {
+          id: "duplicate-id",
+          type: "paragraph",
+          text: "First paragraph",
+        },
+        {
+          id: "duplicate-id",
+          type: "paragraph",
+          text: "Second paragraph",
+        },
+      ],
+    });
+
+    await expect(
+      document.save({ validateBeforeSave: false })
+    ).rejects.toThrow("Duplicate AST node ID");
+  });
+
+  it("should reject invalid parent-child relationships in the pre-save hook", async () => {
+    const document = new ASTDocumentModel({
+      documentId: "doc-presave-002",
+      title: "Pre-save Relationship Test",
+      nodes: [
+        {
+          id: "paragraph-1",
+          type: "paragraph",
+          text: "Parent paragraph",
+          children: [
+            {
+              id: "child-1",
+              type: "listItem",
+              text: "Invalid child",
+            },
+          ],
+        },
+      ],
+    });
+
+    await expect(
+      document.save({ validateBeforeSave: false })
+    ).rejects.toThrow("paragraph nodes cannot contain children");
+  });
 });

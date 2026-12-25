@@ -16,15 +16,16 @@ function waitForAwareness(socket: WebSocket): Promise<{ update: string }> { retu
 describe("WebSocket Awareness presence", () => { it("should broadcast one registered user presence to another user", async () => { const clientA = createClient("awareness-broadcast-test"); const clientB = createClient("awareness-broadcast-test"); const docA = new Y.Doc(); const docB = new Y.Doc(); const awarenessA = new awarenessProtocol.Awareness(docA); const awarenessB = new awarenessProtocol.Awareness(docB); try { await Promise.all([registerClient(clientA, "user-a"), registerClient(clientB, "user-b")]); const incoming = waitForAwareness(clientB); awarenessA.setLocalStateField("user", { name: "User A" }); const update = awarenessProtocol.encodeAwarenessUpdate(awarenessA, [awarenessA.clientID]); clientA.send(JSON.stringify({ type: "awareness", update: Buffer.from(update).toString("base64") })); const message = await incoming; awarenessProtocol.applyAwarenessUpdate(awarenessB, new Uint8Array(Buffer.from(message.update, "base64")), "server"); expect(awarenessB.getStates().get(awarenessA.clientID)).toEqual({ user: { name: "User A" } }); } finally { awarenessA.destroy(); awarenessB.destroy(); await Promise.all([closeClient(clientA), closeClient(clientB)]); } });   it("should send existing presence to a newly joined user", async () => {
     const clientA = createClient("awareness-late-join-test");
     const clientB = createClient("awareness-late-join-test");
-    const clientC = createClient("awareness-late-join-test");
 
     const docA = new Y.Doc();
     const docB = new Y.Doc();
-    const docC = new Y.Doc();
 
     const awarenessA = new awarenessProtocol.Awareness(docA);
     const awarenessB = new awarenessProtocol.Awareness(docB);
-    const awarenessC = new awarenessProtocol.Awareness(docC);
+
+    let clientC: WebSocket | undefined;
+    let docC: Y.Doc | undefined;
+    let awarenessC: awarenessProtocol.Awareness | undefined;
 
     try {
       await Promise.all([
@@ -54,9 +55,19 @@ describe("WebSocket Awareness presence", () => { it("should broadcast one regist
         "server",
       );
 
+      clientC = createClient("awareness-late-join-test");
+
       const lateJoinerUpdate = waitForAwareness(clientC);
 
+      await new Promise<void>((resolve, reject) => {
+        clientC!.once("open", resolve);
+        clientC!.once("error", reject);
+      });
+
       const initialMessage = await lateJoinerUpdate;
+
+      docC = new Y.Doc();
+      awarenessC = new awarenessProtocol.Awareness(docC);
 
       awarenessProtocol.applyAwarenessUpdate(
         awarenessC,
@@ -70,12 +81,12 @@ describe("WebSocket Awareness presence", () => { it("should broadcast one regist
     } finally {
       awarenessA.destroy();
       awarenessB.destroy();
-      awarenessC.destroy();
+      awarenessC?.destroy();
 
       await Promise.all([
         closeClient(clientA),
         closeClient(clientB),
-        closeClient(clientC),
+        ...(clientC ? [closeClient(clientC)] : []),
       ]);
     }
   });   it("should remove user presence when the user disconnects", async () => {

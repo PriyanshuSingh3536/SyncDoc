@@ -160,6 +160,45 @@ astDocumentSchema.pre("validate", function () {
   validateNodes(this.nodes);
 });
 
+// Recursively verify block IDs and parent-child relationships before saving.
+astDocumentSchema.pre("save", function () {
+  const blockIds = new Set<string>();
+
+  const traceBlockRelationships = (
+    nodes: StoredASTNode[],
+    parentType?: ASTNodeType
+  ): void => {
+    for (const node of nodes) {
+      if (!node.id?.trim()) {
+        throw new Error("Every AST node must have a valid ID");
+      }
+
+      if (blockIds.has(node.id)) {
+        throw new Error(`Duplicate AST node ID: ${node.id}`);
+      }
+
+      blockIds.add(node.id);
+
+      if (node.children?.length) {
+        if (node.type !== "list") {
+          throw new Error(`${node.type} nodes cannot contain children`);
+        }
+
+        if (node.children.some((child) => child.type !== "listItem")) {
+          throw new Error("List nodes can only contain listItem nodes");
+        }
+
+        traceBlockRelationships(node.children, node.type);
+      }
+
+      if (parentType && parentType !== "list") {
+        throw new Error("Only list nodes can contain child nodes");
+      }
+    }
+  };
+
+  traceBlockRelationships(this.nodes);
+});
 export const ASTDocumentModel = mongoose.model<ASTDocumentRecord>(
   "ASTDocument",
   astDocumentSchema
