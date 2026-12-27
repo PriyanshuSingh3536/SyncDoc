@@ -66,3 +66,10 @@ export const deleteASTDocument = async (
     message: "Document deleted successfully",
   };
 };
+
+// Fetch all documents, newest updated first.
+export const getAllASTDocuments = async () => {
+  return await ASTDocumentModel.find({})
+    .sort({ updatedAt: -1 })
+    .lean();
+};

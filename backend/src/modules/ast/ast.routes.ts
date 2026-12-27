@@ -2,6 +2,7 @@ import { Router } from "express";
 import {
   createASTDocument,
   getASTDocument,
+  getAllASTDocuments,
   updateASTDocument,
   deleteASTDocument,
 } from "./services/ast-document.service.js";
@@ -45,6 +46,25 @@ router.post("/", async (req, res) => {
   }
 });
 
+// Get all documents, newest updated first.
+router.get("/", async (_req, res) => {
+  try {
+    const documents = await getAllASTDocuments();
+
+    res.status(200).json({
+      success: true,
+      data: documents,
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Failed to fetch documents";
+
+    res.status(500).json({
+      success: false,
+      message,
+    });
+  }
+});
 // Get a document by ID.
 router.get("/:documentId", async (req, res) => {
   try {
