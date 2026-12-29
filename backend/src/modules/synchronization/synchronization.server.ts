@@ -1,5 +1,7 @@
 import * as awarenessProtocol from "y-protocols/awareness";
 import * as Y from "yjs";
+import mongoose from "mongoose";
+import SyncState from "./sync-state.model.js";
 import * as encoding from "lib0/encoding";
 import * as decoding from "lib0/decoding";
 import * as syncProtocol from "y-protocols/sync";
@@ -17,9 +19,12 @@ interface DocumentRoom {
   locks: BlockLockingService;
   users: Map<WebSocket, string>;
   awarenessClients: Map<WebSocket, Set<number>>;
+  persistQueue: Promise<void>;
+  initialized: boolean;
 }
 
 const rooms = new Map<string, DocumentRoom>();
+const roomPromises = new Map<string, Promise<DocumentRoom>>();
 
 const messageSync = 0;
 const messageLock = 1;
@@ -41,88 +46,178 @@ function broadcast(
   }
 }
 
-function getDocumentRoom(documentId: string): DocumentRoom {
-  let room = rooms.get(documentId);
+async function createDocumentRoom(
+  documentId: string
+): Promise<DocumentRoom> {
+  const doc = new Y.Doc();
 
-  if (!room) {
-    const doc = new Y.Doc();
-const awareness = new awarenessProtocol.Awareness(doc);
-const clients = new Set<WebSocket>();
-    const awarenessClients = new Map<WebSocket, Set<number>>();
-    room = {
-  doc,
-  awareness,
-  clients,
-  locks: new BlockLockingService(),
-  users: new Map(),
-  awarenessClients,
-};
+  let initialized = false;
 
-    rooms.set(documentId, room);
+  if (mongoose.connection.readyState === 1) {
+    const savedState = await SyncState.findOne({ documentId }).lean();
 
-    doc.on("update", (update: Uint8Array, origin: WebSocket | null) => {
-      const encoder = encoding.createEncoder();
+    if (savedState?.state) {
+      Y.applyUpdate(doc, new Uint8Array(savedState.state));
+    }
 
-      encoding.writeVarUint(encoder, messageSync);
-      syncProtocol.writeUpdate(encoder, update);
+    // New empty rooms must also persist their first edit.
+    initialized = true;
+  }
 
-      const message = Buffer.from(encoding.toUint8Array(encoder));
+  const awareness = new awarenessProtocol.Awareness(doc);
+  const clients = new Set<WebSocket>();
+  const awarenessClients = new Map<WebSocket, Set<number>>();
+
+  const room: DocumentRoom = {
+    doc,
+    awareness,
+    clients,
+    locks: new BlockLockingService(),
+    users: new Map<WebSocket, string>(),
+    awarenessClients,
+    persistQueue: Promise.resolve(),
+    initialized,
+  };
+
+  doc.on("update", (update: Uint8Array, origin: WebSocket | null) => {
+    const encoder = encoding.createEncoder();
+
+    encoding.writeVarUint(encoder, messageSync);
+    syncProtocol.writeUpdate(encoder, update);
+
+    const message = Buffer.from(encoding.toUint8Array(encoder));
+
+    for (const client of clients) {
+      if (
+        client !== origin &&
+        client.readyState === WebSocket.OPEN
+      ) {
+        client.send(message);
+      }
+    }
+
+    if (!room.initialized || mongoose.connection.readyState !== 1) {
+      return;
+    }
+
+    room.persistQueue = room.persistQueue
+      .then(async () => {
+        if (mongoose.connection.readyState !== 1) {
+          return;
+        }
+
+        const state = Y.encodeStateAsUpdate(doc);
+
+        await SyncState.updateOne(
+          { documentId },
+          {
+            $set: {
+              state: Buffer.from(state),
+              initialized: true,
+            },
+          },
+          { upsert: true }
+        );
+      })
+      .catch((error: unknown) => {
+        console.error(
+          `Failed to persist Yjs state for ${documentId}:`,
+          error
+        );
+      });
+  });
+
+  awareness.on(
+    "update",
+    (
+      {
+        added,
+        updated,
+        removed,
+      }: {
+        added: number[];
+        updated: number[];
+        removed: number[];
+      },
+      origin: unknown
+    ) => {
+      const changedClients = [...added, ...updated, ...removed];
+
+      if (origin instanceof WebSocket) {
+        let ownedClients = awarenessClients.get(origin);
+
+        if (!ownedClients) {
+          ownedClients = new Set<number>();
+          awarenessClients.set(origin, ownedClients);
+        }
+
+        for (const clientId of [...added, ...updated]) {
+          ownedClients.add(clientId);
+        }
+
+        for (const clientId of removed) {
+          ownedClients.delete(clientId);
+        }
+
+        if (ownedClients.size === 0) {
+          awarenessClients.delete(origin);
+        }
+      }
+
+      if (changedClients.length === 0) {
+        return;
+      }
+
+      const awarenessUpdate = awarenessProtocol.encodeAwarenessUpdate(
+        awareness,
+        changedClients
+      );
+
+      const awarenessMessage = JSON.stringify({
+        type: "awareness",
+        update: Buffer.from(awarenessUpdate).toString("base64"),
+      });
 
       for (const client of clients) {
         if (
           client !== origin &&
           client.readyState === WebSocket.OPEN
         ) {
-          client.send(message);
+          client.send(awarenessMessage);
         }
       }
-    });
+    }
+  );
 
-    awareness.on("update", ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) => {
-      const changedClients = [...added, ...updated, ...removed];
-      if (origin instanceof WebSocket) {
-  let ownedClients = awarenessClients.get(origin);
-
-  if (!ownedClients) {
-    ownedClients = new Set<number>();
-    awarenessClients.set(origin, ownedClients);
-  }
-
-  for (const clientId of [...added, ...updated]) {
-    ownedClients.add(clientId);
-  }
-
-  for (const clientId of removed) {
-    ownedClients.delete(clientId);
-  }
-
-  if (ownedClients.size === 0) {
-    awarenessClients.delete(origin);
-  }
-}
-      if (changedClients.length === 0) {
-        return;
-      }
-
-      const update = awarenessProtocol.encodeAwarenessUpdate(
-        awareness,
-        changedClients,
-      );
-
-      const message = JSON.stringify({
-        type: "awareness",
-        update: Buffer.from(update).toString("base64"),
-      });
-
-      for (const client of clients) {
-        if (client !== origin && client.readyState === WebSocket.OPEN) {
-          client.send(message);
-        }
-      }
-    });
-  }
+  rooms.set(documentId, room);
 
   return room;
+}
+
+async function getDocumentRoom(
+  documentId: string
+): Promise<DocumentRoom> {
+  const existingRoom = rooms.get(documentId);
+
+  if (existingRoom) {
+    return existingRoom;
+  }
+
+  const pendingRoom = roomPromises.get(documentId);
+
+  if (pendingRoom) {
+    return pendingRoom;
+  }
+
+  const creation = createDocumentRoom(documentId);
+
+  roomPromises.set(documentId, creation);
+
+  try {
+    return await creation;
+  } finally {
+    roomPromises.delete(documentId);
+  }
 }
 
 function sendSyncStep1(ws: WebSocket, doc: Y.Doc): void {
@@ -258,8 +353,16 @@ export function attachSynchronization(server: Server): void {
 
     const documentId = match[1];
 
-    wss.handleUpgrade(request, socket, head, (ws) => {
-      const room = getDocumentRoom(documentId);
+    wss.handleUpgrade(request, socket, head, async (ws) => {
+      let room: DocumentRoom;
+
+      try {
+        room = await getDocumentRoom(documentId);
+      } catch (error) {
+        console.error("Unable to load synchronization room:", error);
+        ws.close(1011, "Unable to load document state");
+        return;
+      }
 
       room.clients.add(ws);
 

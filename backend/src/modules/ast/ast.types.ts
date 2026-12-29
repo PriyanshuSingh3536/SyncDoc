@@ -4,16 +4,33 @@ export type ASTNodeType =
   | "code"
   | "list"
   | "listItem"
-  | "quote";
+  | "quote"
+  | "image"
+  | "horizontalRule"
+  | "table"
+  | "tableRow"
+  | "tableCell"
+  | "taskList"
+  | "taskItem";
 
 export interface ASTMark {
-  type: "bold" | "italic" | "underline" | "strike" | "textStyle" | "highlight";
+  type:
+    | "bold"
+    | "italic"
+    | "underline"
+    | "strike"
+    | "textStyle"
+    | "highlight"
+    | "link";
   attrs?: {
     color?: string;
     backgroundColor?: string;
     fontFamily?: string;
     fontSize?: string;
     lineHeight?: string;
+    href?: string;
+    target?: string;
+    rel?: string;
   };
 }
 
@@ -25,11 +42,11 @@ export interface ASTTextSegment {
 export interface BaseASTNode {
   id: string;
   type: ASTNodeType;
-  children?: ASTNode[];
   alignment?: "left" | "center" | "right" | "justify";
   paragraphStyle?: "normal" | "title" | "subtitle";
   indent?: number;
   lineHeight?: string;
+  children?: ASTNode[];
 }
 
 export interface HeadingNode extends BaseASTNode {
@@ -73,13 +90,60 @@ export interface QuoteNode extends BaseASTNode {
   segments?: ASTTextSegment[];
 }
 
+export interface ImageNode extends BaseASTNode {
+  type: "image";
+  src: string;
+  alt?: string;
+  title?: string;
+  width?: string;
+}
+
+export interface HorizontalRuleNode extends BaseASTNode {
+  type: "horizontalRule";
+}
+
+export interface TableNode extends BaseASTNode {
+  type: "table";
+  children: TableRowNode[];
+}
+
+export interface TableRowNode extends BaseASTNode {
+  type: "tableRow";
+  children: TableCellNode[];
+}
+
+export interface TableCellNode extends BaseASTNode {
+  type: "tableCell";
+  header?: boolean;
+  colspan?: number;
+  rowspan?: number;
+}
+
+export interface TaskListNode extends BaseASTNode {
+  type: "taskList";
+  children: TaskItemNode[];
+}
+
+export interface TaskItemNode extends BaseASTNode {
+  type: "taskItem";
+  checked: boolean;
+  children: ASTNode[];
+}
+
 export type ASTNode =
   | HeadingNode
   | ParagraphNode
   | CodeNode
   | ListNode
   | ListItemNode
-  | QuoteNode;
+  | QuoteNode
+  | ImageNode
+  | TableNode
+  | HorizontalRuleNode
+  | TableRowNode
+  | TableCellNode
+  | TaskListNode
+  | TaskItemNode;
 
 export interface ASTDocument {
   documentId: string;
