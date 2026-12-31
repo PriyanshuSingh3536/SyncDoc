@@ -164,6 +164,13 @@ function validateASTNodes(
     if (blockIds.has(node.id)) throw new Error(`Duplicate AST node ID: ${node.id}`);
     blockIds.add(node.id);
 
+    if (
+      node.indent !== undefined &&
+      (!Number.isInteger(node.indent) || node.indent < 0 || node.indent > 8)
+    ) {
+      throw new Error("Invalid AST node indent");
+    }
+
     if (parentType) {
       const allowed = allowedChildren[parentType] ?? [];
       if (!allowed.includes(node.type)) {
