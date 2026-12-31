@@ -56,10 +56,10 @@ async function createDocumentRoom(
   let initialized = false;
 
   if (mongoose.connection.readyState === 1) {
-    const savedState = await SyncState.findOne({ documentId }).lean();
+    const savedState = await SyncState.findOne({ documentId });
 
     if (savedState?.state) {
-      Y.applyUpdate(doc, new Uint8Array(savedState.state));
+      Y.applyUpdate(doc, Buffer.from(savedState.state));
 
       // Any existing persisted Yjs state is authoritative.
       initialized = true;
@@ -280,11 +280,11 @@ async function handleInitialization(
 ): Promise<void> {
   const role = room.roles.get(ws);
 
-  if (role !== "owner" && role !== "editor") {
+  if (role !== "owner" && role !== "editor" && role !== "viewer") {
     ws.send(JSON.stringify({
       type: "initialize-result",
       accepted: false,
-      message: "You do not have permission to initialize this document.",
+      message: "You do not have permission to access this document.",
     }));
     return;
   }
@@ -315,6 +315,30 @@ async function handleInitialization(
       state: Buffer.from(authoritativeState).toString("base64"),
     }));
 
+    return;
+  }
+
+  // Viewers may seed an empty in-memory room from the document
+  // data they are authorized to read, but must never persist it.
+  if (role === "viewer") {
+    try {
+      room.initialized = true;
+      Y.applyUpdate(room.doc, Buffer.from(payload.state, "base64"), ws);
+
+      const state = Y.encodeStateAsUpdate(room.doc);
+      ws.send(JSON.stringify({
+        type: "initialize-result",
+        accepted: true,
+        state: Buffer.from(state).toString("base64"),
+      }));
+    } catch {
+      room.initialized = false;
+      ws.send(JSON.stringify({
+        type: "initialize-result",
+        accepted: false,
+        message: "Document initialization failed.",
+      }));
+    }
     return;
   }
 
