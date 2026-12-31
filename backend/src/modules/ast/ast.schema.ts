@@ -5,6 +5,23 @@ import type {
   ASTTextSegment,
 } from "./ast.types.js";
 
+export type CollaboratorRole = "editor" | "viewer";
+
+export interface ASTCollaborator {
+  userId: string;
+  email: string;
+  role: CollaboratorRole;
+  invitedAt: Date;
+}
+
+export interface ASTInvitation {
+  token: string;
+  role: CollaboratorRole;
+  createdBy: string;
+  createdAt: Date;
+  expiresAt: Date;
+}
+
 interface StoredASTNode {
   id: string;
   type: ASTNodeType;
@@ -30,24 +47,29 @@ interface StoredASTNode {
 }
 
 export interface ASTDocumentRecord {
+  ownerId: string;
   documentId: string;
   title: string;
   nodes: StoredASTNode[];
+  collaborators: ASTCollaborator[];
+  invitations: ASTInvitation[];
 }
+
+const collaboratorSchema = new Schema<ASTCollaborator>(
+  {
+    userId: { type: String, required: true, trim: true },
+    email: { type: String, required: true, lowercase: true, trim: true },
+    role: { type: String, enum: ["editor", "viewer"], required: true },
+    invitedAt: { type: Date, default: Date.now },
+  },
+  { _id: false, strict: true }
+);
 
 const astMarkSchema = new Schema(
   {
     type: {
       type: String,
-      enum: [
-        "bold",
-        "italic",
-        "underline",
-        "strike",
-        "textStyle",
-        "highlight",
-        "link",
-      ],
+      enum: ["bold", "italic", "underline", "strike", "textStyle", "highlight", "link"],
       required: true,
     },
     attrs: {
@@ -61,59 +83,31 @@ const astMarkSchema = new Schema(
       rel: { type: String, default: undefined },
     },
   },
-  {
-    _id: false,
-    strict: true,
-  }
+  { _id: false, strict: true }
 );
 
 const astTextSegmentSchema = new Schema(
   {
     text: { type: String, required: true },
-    marks: {
-      type: [astMarkSchema],
-      default: undefined,
-    },
+    marks: { type: [astMarkSchema], default: undefined },
   },
-  {
-    _id: false,
-    strict: true,
-  }
+  { _id: false, strict: true }
 );
 
 const astNodeSchema = new Schema<StoredASTNode>(
   {
-    id: {
-      type: String,
-      required: true,
-      trim: true,
-    },
+    id: { type: String, required: true, trim: true },
     type: {
       type: String,
       enum: [
-        "heading",
-        "paragraph",
-        "code",
-        "list",
-        "listItem",
-        "quote",
-        "image",
-        "horizontalRule",
-        "table",
-        "tableRow",
-        "tableCell",
-        "taskList",
-        "taskItem",
+        "heading", "paragraph", "code", "list", "listItem", "quote",
+        "image", "horizontalRule", "table", "tableRow", "tableCell",
+        "taskList", "taskItem",
       ],
       required: true,
     },
     text: { type: String, default: undefined },
-    level: {
-      type: Number,
-      min: 1,
-      max: 6,
-      default: undefined,
-    },
+    level: { type: Number, min: 1, max: 6, default: undefined },
     language: { type: String, default: undefined },
     ordered: { type: Boolean, default: undefined },
     alignment: {
@@ -126,61 +120,29 @@ const astNodeSchema = new Schema<StoredASTNode>(
       enum: ["normal", "title", "subtitle"],
       default: undefined,
     },
-    indent: {
-      type: Number,
-      min: 0,
-      max: 8,
-      default: undefined,
-    },
+    indent: { type: Number, min: 0, max: 8, default: undefined },
     lineHeight: { type: String, default: undefined },
-    marks: {
-      type: [astMarkSchema],
-      default: undefined,
-    },
-    segments: {
-      type: [astTextSegmentSchema],
-      default: undefined,
-    },
+    marks: { type: [astMarkSchema], default: undefined },
+    segments: { type: [astTextSegmentSchema], default: undefined },
     src: { type: String, default: undefined },
     alt: { type: String, default: undefined },
     title: { type: String, default: undefined },
     width: { type: String, default: undefined },
     header: { type: Boolean, default: undefined },
-    colspan: {
-      type: Number,
-      min: 1,
-      default: undefined,
-    },
-    rowspan: {
-      type: Number,
-      min: 1,
-      default: undefined,
-    },
+    colspan: { type: Number, min: 1, default: undefined },
+    rowspan: { type: Number, min: 1, default: undefined },
     checked: { type: Boolean, default: undefined },
   },
-  {
-    _id: false,
-    strict: true,
-  }
+  { _id: false, strict: true }
 );
 
 astNodeSchema.add({
-  children: {
-    type: [astNodeSchema],
-    default: undefined,
-  },
+  children: { type: [astNodeSchema], default: undefined },
 });
 
 const contentBlockTypes = new Set<ASTNodeType>([
-  "heading",
-  "paragraph",
-  "code",
-  "list",
-  "quote",
-  "image",
-  "horizontalRule",
-  "table",
-  "taskList",
+  "heading", "paragraph", "code", "list", "quote",
+  "image", "horizontalRule", "table", "taskList",
 ]);
 
 const allowedChildren: Partial<Record<ASTNodeType, ASTNodeType[]>> = {
@@ -198,58 +160,28 @@ function validateASTNodes(
   blockIds = new Set<string>()
 ): void {
   for (const node of nodes) {
-    if (!node.id?.trim()) {
-      throw new Error("Every AST node must have a valid ID");
-    }
-
-    if (blockIds.has(node.id)) {
-      throw new Error(`Duplicate AST node ID: ${node.id}`);
-    }
+    if (!node.id?.trim()) throw new Error("Every AST node must have a valid ID");
+    if (blockIds.has(node.id)) throw new Error(`Duplicate AST node ID: ${node.id}`);
     blockIds.add(node.id);
-
-    if (
-      node.indent !== undefined &&
-      (!Number.isInteger(node.indent) ||
-        node.indent < 0 ||
-        node.indent > 8)
-    ) {
-      throw new Error("Invalid node indentation");
-    }
 
     if (parentType) {
       const allowed = allowedChildren[parentType] ?? [];
       if (!allowed.includes(node.type)) {
-        throw new Error(
-          `${parentType} nodes cannot contain ${node.type} nodes`
-        );
+        throw new Error(`${parentType} nodes cannot contain ${node.type} nodes`);
       }
     }
 
-    if (node.type === "heading") {
-      if (
-        node.text === undefined ||
-        !Number.isInteger(node.level) ||
-        node.level! < 1 ||
-        node.level! > 6
-      ) {
-        throw new Error("Invalid heading node");
-      }
+    if (node.type === "heading" &&
+      (node.text === undefined || !Number.isInteger(node.level) || node.level! < 1 || node.level! > 6)) {
+      throw new Error("Invalid heading node");
     }
 
-    if (
-      node.type === "paragraph" ||
-      node.type === "quote" ||
-      node.type === "listItem"
-    ) {
-      if (node.text === undefined) {
-        throw new Error(`Text is required for ${node.type} nodes`);
-      }
+    if (["paragraph", "quote", "listItem"].includes(node.type) && node.text === undefined) {
+      throw new Error(`Text is required for ${node.type} nodes`);
     }
 
-    if (node.type === "code") {
-      if (node.text === undefined || !node.language?.trim()) {
-        throw new Error("Code nodes require text and a language");
-      }
+    if (node.type === "code" && (node.text === undefined || !node.language?.trim())) {
+      throw new Error("Code nodes require text and a language");
     }
 
     if (node.type === "list" && typeof node.ordered !== "boolean") {
@@ -260,15 +192,11 @@ function validateASTNodes(
       throw new Error("Image nodes require a source");
     }
 
-    if (node.type === "table" && node.children?.some(
-      (child) => child.type !== "tableRow"
-    )) {
+    if (node.type === "table" && node.children?.some(child => child.type !== "tableRow")) {
       throw new Error("Table nodes can only contain tableRow nodes");
     }
 
-    if (node.type === "tableRow" && node.children?.some(
-      (child) => child.type !== "tableCell"
-    )) {
+    if (node.type === "tableRow" && node.children?.some(child => child.type !== "tableCell")) {
       throw new Error("Table rows can only contain tableCell nodes");
     }
 
@@ -277,60 +205,46 @@ function validateASTNodes(
     }
 
     if (
-      node.type !== "list" &&
-      node.type !== "table" &&
-      node.type !== "tableRow" &&
-      node.type !== "tableCell" &&
-      node.type !== "taskList" &&
-      node.type !== "taskItem" &&
+      !["list", "table", "tableRow", "tableCell", "taskList", "taskItem"].includes(node.type) &&
       node.children?.length
     ) {
       throw new Error(`${node.type} nodes cannot contain children`);
     }
 
     if (
-      (node.type === "list" ||
-        node.type === "table" ||
-        node.type === "tableRow" ||
-        node.type === "tableCell" ||
-        node.type === "taskList" ||
-        node.type === "taskItem") &&
-      !node.children?.length &&
-      (node.type === "table" || node.type === "tableRow")
+      ["table", "tableRow"].includes(node.type) &&
+      !node.children?.length
     ) {
       throw new Error(`${node.type} nodes require child nodes`);
     }
 
-    if (node.children?.length) {
-      validateASTNodes(node.children, node.type, blockIds);
-    }
+    if (node.children?.length) validateASTNodes(node.children, node.type, blockIds);
   }
 }
 
+const invitationSchema = new Schema<ASTInvitation>(
+  {
+    token: { type: String, required: true, trim: true },
+    role: { type: String, enum: ["editor", "viewer"], required: true },
+    createdBy: { type: String, required: true, trim: true },
+    createdAt: { type: Date, default: Date.now },
+    expiresAt: { type: Date, required: true },
+  },
+  { _id: false, strict: true }
+);
 const astDocumentSchema = new Schema<ASTDocumentRecord>(
   {
-    documentId: {
-      type: String,
-      required: true,
-      unique: true,
-      trim: true,
-    },
-    title: {
-      type: String,
-      required: true,
-      trim: true,
-      maxlength: 200,
-    },
-    nodes: {
-      type: [astNodeSchema],
-      required: true,
+    ownerId: { type: String, required: true, index: true, trim: true },
+    documentId: { type: String, required: true, unique: true, trim: true },
+    title: { type: String, required: true, trim: true, maxlength: 200 },
+    nodes: { type: [astNodeSchema], required: true, default: [] },
+    collaborators: {
+      type: [collaboratorSchema],
       default: [],
     },
+    invitations: { type: [invitationSchema], default: [] },
   },
-  {
-    timestamps: true,
-    versionKey: false,
-  }
+  { timestamps: true, versionKey: false }
 );
 
 astDocumentSchema.pre("validate", function () {

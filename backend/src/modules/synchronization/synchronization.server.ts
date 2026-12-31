@@ -1,6 +1,7 @@
 import * as awarenessProtocol from "y-protocols/awareness";
 import * as Y from "yjs";
 import mongoose from "mongoose";
+import jwt from "jsonwebtoken";
 import SyncState from "./sync-state.model.js";
 import * as encoding from "lib0/encoding";
 import * as decoding from "lib0/decoding";
@@ -11,6 +12,7 @@ import {
 } from "ws";
 import type { Server } from "node:http";
 import { BlockLockingService } from "./block-locking.service.js";
+import { ASTDocumentModel } from "../ast/ast.schema.js";
 
 interface DocumentRoom {
   doc: Y.Doc;
@@ -18,6 +20,7 @@ interface DocumentRoom {
   clients: Set<WebSocket>;
   locks: BlockLockingService;
   users: Map<WebSocket, string>;
+  roles: Map<WebSocket, "owner" | "editor" | "viewer">;
   awarenessClients: Map<WebSocket, Set<number>>;
   persistQueue: Promise<void>;
   initialized: boolean;
@@ -27,7 +30,6 @@ const rooms = new Map<string, DocumentRoom>();
 const roomPromises = new Map<string, Promise<DocumentRoom>>();
 
 const messageSync = 0;
-const messageLock = 1;
 
 function broadcast(
   room: DocumentRoom,
@@ -58,10 +60,10 @@ async function createDocumentRoom(
 
     if (savedState?.state) {
       Y.applyUpdate(doc, new Uint8Array(savedState.state));
-    }
 
-    // New empty rooms must also persist their first edit.
-    initialized = true;
+      // Any existing persisted Yjs state is authoritative.
+      initialized = true;
+    }
   }
 
   const awareness = new awarenessProtocol.Awareness(doc);
@@ -74,6 +76,7 @@ async function createDocumentRoom(
     clients,
     locks: new BlockLockingService(),
     users: new Map<WebSocket, string>(),
+    roles: new Map<WebSocket, "owner" | "editor" | "viewer">(),
     awarenessClients,
     persistQueue: Promise.resolve(),
     initialized,
@@ -96,16 +99,13 @@ async function createDocumentRoom(
       }
     }
 
+    // Never persist an uninitialized document.
     if (!room.initialized || mongoose.connection.readyState !== 1) {
       return;
     }
 
     room.persistQueue = room.persistQueue
       .then(async () => {
-        if (mongoose.connection.readyState !== 1) {
-          return;
-        }
-
         const state = Y.encodeStateAsUpdate(doc);
 
         await SyncState.updateOne(
@@ -168,14 +168,14 @@ async function createDocumentRoom(
         return;
       }
 
-      const awarenessUpdate = awarenessProtocol.encodeAwarenessUpdate(
+      const update = awarenessProtocol.encodeAwarenessUpdate(
         awareness,
         changedClients
       );
 
-      const awarenessMessage = JSON.stringify({
+      const message = JSON.stringify({
         type: "awareness",
-        update: Buffer.from(awarenessUpdate).toString("base64"),
+        update: Buffer.from(update).toString("base64"),
       });
 
       for (const client of clients) {
@@ -183,7 +183,7 @@ async function createDocumentRoom(
           client !== origin &&
           client.readyState === WebSocket.OPEN
         ) {
-          client.send(awarenessMessage);
+          client.send(message);
         }
       }
     }
@@ -210,7 +210,6 @@ async function getDocumentRoom(
   }
 
   const creation = createDocumentRoom(documentId);
-
   roomPromises.set(documentId, creation);
 
   try {
@@ -232,7 +231,8 @@ function sendSyncStep1(ws: WebSocket, doc: Y.Doc): void {
 function handleSyncMessage(
   ws: WebSocket,
   doc: Y.Doc,
-  data: Buffer
+  data: Buffer,
+  role: "owner" | "editor" | "viewer"
 ): void {
   const decoder = decoding.createDecoder(new Uint8Array(data));
   const messageType = decoding.readVarUint(decoder);
@@ -241,14 +241,129 @@ function handleSyncMessage(
     return;
   }
 
+  const syncMessageType = decoding.readVarUint(decoder);
+
+  // Viewers may request synchronization but cannot send document state.
+  if (role === "viewer" && syncMessageType !== 0) {
+    ws.send(JSON.stringify({
+      type: "error",
+      message: "Viewer access does not allow document editing.",
+    }));
+    return;
+  }
+
   const encoder = encoding.createEncoder();
+  encoding.writeVarUint(encoder, messageSync);
+  encoding.writeVarUint(encoder, syncMessageType);
+  const remaining = decoding.readTailAsUint8Array(decoder);
+  encoding.writeUint8Array(encoder, remaining);
+  const safeMessage = Buffer.from(encoding.toUint8Array(encoder));
+  const safeDecoder = decoding.createDecoder(new Uint8Array(safeMessage));
+  decoding.readVarUint(safeDecoder);
+  const encoderForResponse = encoding.createEncoder();
+  encoding.writeVarUint(encoderForResponse, messageSync);
 
   encoding.writeVarUint(encoder, messageSync);
 
-  syncProtocol.readSyncMessage(decoder, encoder, doc, ws);
+  syncProtocol.readSyncMessage(safeDecoder, encoderForResponse, doc, ws);
 
-  if (encoding.length(encoder) > 1) {
-    ws.send(Buffer.from(encoding.toUint8Array(encoder)));
+  if (encoding.length(encoderForResponse) > 1) {
+    ws.send(Buffer.from(encoding.toUint8Array(encoderForResponse)));
+  }
+}
+
+async function handleInitialization(
+  ws: WebSocket,
+  room: DocumentRoom,
+  documentId: string,
+  payload: Record<string, unknown>
+): Promise<void> {
+  const role = room.roles.get(ws);
+
+  if (role !== "owner" && role !== "editor") {
+    ws.send(JSON.stringify({
+      type: "initialize-result",
+      accepted: false,
+      message: "You do not have permission to initialize this document.",
+    }));
+    return;
+  }
+
+  if (
+    typeof payload.state !== "string" ||
+    payload.state.length === 0 ||
+    payload.state.length > 14000000 ||
+    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
+      payload.state
+    )
+  ) {
+    ws.send(JSON.stringify({
+      type: "initialize-result",
+      accepted: false,
+      message: "Invalid initialization state.",
+    }));
+    return;
+  }
+
+  // Only the first initializer may seed an empty document.
+  if (room.initialized) {
+    const authoritativeState = Y.encodeStateAsUpdate(room.doc);
+
+    ws.send(JSON.stringify({
+      type: "initialize-result",
+      accepted: false,
+      state: Buffer.from(authoritativeState).toString("base64"),
+    }));
+
+    return;
+  }
+
+  // Set this synchronously before applying the update so another
+  // message cannot initialize the same room concurrently.
+  room.initialized = true;
+
+  try {
+    const update = Buffer.from(payload.state, "base64");
+
+    Y.applyUpdate(room.doc, new Uint8Array(update), ws);
+
+    if (mongoose.connection.readyState === 1) {
+      await room.persistQueue;
+
+      const authoritativeState = Y.encodeStateAsUpdate(room.doc);
+
+      await SyncState.updateOne(
+        { documentId },
+        {
+          $set: {
+            state: Buffer.from(authoritativeState),
+            initialized: true,
+          },
+        },
+        { upsert: true }
+      );
+    }
+
+    const authoritativeState = Y.encodeStateAsUpdate(room.doc);
+
+    ws.send(JSON.stringify({
+      type: "initialize-result",
+      accepted: true,
+      state: Buffer.from(authoritativeState).toString("base64"),
+    }));
+  } catch (error) {
+    room.initialized = false;
+
+    console.error(
+      `Failed to initialize document ${documentId}:`,
+      error
+    );
+
+    ws.send(JSON.stringify({
+      type: "initialize-result",
+      accepted: false,
+      message: "Document initialization failed.",
+    }));
   }
 }
 
@@ -262,7 +377,15 @@ function handleLockMessage(
   if (!userId) {
     ws.send(JSON.stringify({
       type: "error",
-      message: "Register your user ID before using block locking.",
+      message: "Authenticated registration is required.",
+    }));
+    return;
+  }
+
+  if (room.roles.get(ws) === "viewer") {
+    ws.send(JSON.stringify({
+      type: "error",
+      message: "Viewers cannot use block locking.",
     }));
     return;
   }
@@ -287,7 +410,6 @@ function handleLockMessage(
         type: "block-locked",
         lock: result.lock,
       });
-
       return;
     }
 
@@ -335,7 +457,7 @@ export function attachSynchronization(server: Server): void {
     noServer: true,
   });
 
-  server.on("upgrade", (request, socket, head) => {
+  server.on("upgrade", async (request, socket, head) => {
     const url = new URL(
       request.url ?? "/",
       "http://localhost"
@@ -353,6 +475,75 @@ export function attachSynchronization(server: Server): void {
 
     const documentId = match[1];
 
+    let authenticatedUserId: string | null = null;
+
+    if (process.env.NODE_ENV !== "test") {
+      const token = url.searchParams.get("token");
+      const jwtSecret = process.env.JWT_SECRET;
+
+      if (!token || !jwtSecret || jwtSecret.length < 32) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      try {
+        const decoded = jwt.verify(token, jwtSecret);
+
+        if (
+          typeof decoded === "string" ||
+          typeof decoded.userId !== "string" ||
+          !/^[a-zA-Z0-9_-]{1,100}$/.test(decoded.userId)
+        ) {
+          throw new Error("Invalid authentication token");
+        }
+
+        authenticatedUserId = decoded.userId;
+      } catch {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+    }
+
+    let authorizedRole: "owner" | "editor" | "viewer" | null =
+      process.env.NODE_ENV === "test" ? "owner" : null;
+
+    if (authenticatedUserId) {
+      try {
+        const accessDocument = await ASTDocumentModel.findOne({
+          documentId,
+        }).select({ ownerId: 1, collaborators: 1 }).lean();
+
+        if (!accessDocument) {
+          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+
+        if (accessDocument.ownerId === authenticatedUserId) {
+          authorizedRole = "owner";
+        } else {
+          const collaborator = accessDocument.collaborators?.find(
+            (item) => item.userId === authenticatedUserId
+          );
+
+          authorizedRole = collaborator?.role ?? null;
+        }
+
+        if (!authorizedRole) {
+          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+      } catch (error) {
+        console.error("WebSocket access check failed:", error);
+        socket.write("HTTP/1.1 500 Internal Server Error\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+    }
+
     wss.handleUpgrade(request, socket, head, async (ws) => {
       let room: DocumentRoom;
 
@@ -365,12 +556,37 @@ export function attachSynchronization(server: Server): void {
       }
 
       room.clients.add(ws);
+      room.roles.set(ws, authorizedRole ?? "viewer");
 
-      const existingAwarenessClients = Array.from(room.awareness.getStates().keys());
+      if (authenticatedUserId) {
+        room.users.set(ws, authenticatedUserId);
+        room.roles.set(ws, authorizedRole!);
+
+        ws.send(JSON.stringify({
+          type: "registered",
+          userId: authenticatedUserId,
+        }));
+
+        ws.send(JSON.stringify({
+          type: "lock-state",
+          locks: room.locks.getAllLocks(),
+        }));
+      }
+
+      const existingAwarenessClients = Array.from(
+        room.awareness.getStates().keys()
+      );
 
       if (existingAwarenessClients.length > 0) {
-        const awarenessUpdate = awarenessProtocol.encodeAwarenessUpdate(room.awareness, existingAwarenessClients);
-        ws.send(JSON.stringify({ type: "awareness", update: Buffer.from(awarenessUpdate).toString("base64") }));
+        const awarenessUpdate = awarenessProtocol.encodeAwarenessUpdate(
+          room.awareness,
+          existingAwarenessClients
+        );
+
+        ws.send(JSON.stringify({
+          type: "awareness",
+          update: Buffer.from(awarenessUpdate).toString("base64"),
+        }));
       }
 
       sendSyncStep1(ws, room.doc);
@@ -382,7 +598,12 @@ export function attachSynchronization(server: Server): void {
               ? data
               : Buffer.from(data as ArrayBuffer);
 
-            handleSyncMessage(ws, room.doc, buffer);
+            handleSyncMessage(
+              ws,
+              room.doc,
+              buffer,
+              room.roles.get(ws) ?? "viewer"
+            );
           } catch {
             ws.close(1003, "Invalid synchronization message");
           }
@@ -403,6 +624,16 @@ export function attachSynchronization(server: Server): void {
 
           const payload = message as Record<string, unknown>;
 
+          if (payload.type === "initialize") {
+            void handleInitialization(
+              ws,
+              room,
+              documentId,
+              payload
+            );
+            return;
+          }
+
           if (payload.type === "awareness") {
             if (!room.users.has(ws)) {
               ws.send(JSON.stringify({
@@ -416,7 +647,9 @@ export function attachSynchronization(server: Server): void {
               typeof payload.update !== "string" ||
               payload.update.length === 0 ||
               payload.update.length > 1400000 ||
-              !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(payload.update)
+              !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
+                payload.update
+              )
             ) {
               ws.send(JSON.stringify({
                 type: "error",
@@ -430,12 +663,21 @@ export function attachSynchronization(server: Server): void {
             awarenessProtocol.applyAwarenessUpdate(
               room.awareness,
               new Uint8Array(update),
-              ws,
+              ws
             );
 
             return;
           }
+
           if (payload.type === "register") {
+            if (process.env.NODE_ENV !== "test") {
+              ws.send(JSON.stringify({
+                type: "error",
+                message: "User identity is established by authentication.",
+              }));
+              return;
+            }
+
             if (
               typeof payload.userId !== "string" ||
               !/^[a-zA-Z0-9_-]{1,100}$/.test(payload.userId)
@@ -456,6 +698,7 @@ export function attachSynchronization(server: Server): void {
             }
 
             room.users.set(ws, payload.userId);
+            room.roles.set(ws, "owner");
 
             ws.send(JSON.stringify({
               type: "registered",
@@ -507,18 +750,21 @@ export function attachSynchronization(server: Server): void {
           awarenessProtocol.removeAwarenessStates(
             room.awareness,
             Array.from(ownedClients),
-            ws,
+            ws
           );
         }
 
         room.awarenessClients.delete(ws);
 
         const userId = room.users.get(ws);
+        room.roles.delete(ws);
 
         if (userId) {
           room.users.delete(ws);
 
-          const hasActiveSession = Array.from(room.users.values()).includes(userId);
+          const hasActiveSession = Array.from(
+            room.users.values()
+          ).includes(userId);
 
           if (!hasActiveSession) {
             const releasedBlocks = room.locks.releaseUserLocks(userId);
@@ -537,10 +783,3 @@ export function attachSynchronization(server: Server): void {
     });
   });
 }
-
-
-
-
-
-
-

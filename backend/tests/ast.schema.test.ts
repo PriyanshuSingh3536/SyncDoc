@@ -5,6 +5,7 @@ import { ASTDocumentModel } from "../src/modules/ast/ast.schema.js";
 describe("AST Document Schema", () => {
   it("should accept valid heading and paragraph nodes", async () => {
     const document = new ASTDocumentModel({
+      ownerId: "test-user",
       documentId: "doc-001",
       title: "Test Document",
       nodes: [
@@ -27,6 +28,7 @@ describe("AST Document Schema", () => {
 
   it("should accept valid nested list nodes", async () => {
     const document = new ASTDocumentModel({
+      ownerId: "test-user",
       documentId: "doc-002",
       title: "List Document",
       nodes: [
@@ -55,6 +57,7 @@ describe("AST Document Schema", () => {
 
   it("should reject duplicate block IDs", async () => {
     const document = new ASTDocumentModel({
+      ownerId: "test-user",
       documentId: "doc-003",
       title: "Duplicate ID Test",
       nodes: [
@@ -78,6 +81,7 @@ describe("AST Document Schema", () => {
 
   it("should reject invalid heading levels", async () => {
     const document = new ASTDocumentModel({
+      ownerId: "test-user",
       documentId: "doc-004",
       title: "Invalid Heading",
       nodes: [
@@ -95,6 +99,7 @@ describe("AST Document Schema", () => {
 
   it("should reject paragraph nodes without text", async () => {
     const document = new ASTDocumentModel({
+      ownerId: "test-user",
       documentId: "doc-005",
       title: "Missing Text",
       nodes: [
@@ -111,6 +116,7 @@ describe("AST Document Schema", () => {
   });
   it("should reject duplicate block IDs in the pre-save hook", async () => {
     const document = new ASTDocumentModel({
+      ownerId: "test-user",
       documentId: "doc-presave-001",
       title: "Pre-save Duplicate Test",
       nodes: [
@@ -134,6 +140,7 @@ describe("AST Document Schema", () => {
 
   it("should reject invalid parent-child relationships in the pre-save hook", async () => {
     const document = new ASTDocumentModel({
+      ownerId: "test-user",
       documentId: "doc-presave-002",
       title: "Pre-save Relationship Test",
       nodes: [
