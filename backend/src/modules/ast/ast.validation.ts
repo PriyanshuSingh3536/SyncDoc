@@ -1,4 +1,4 @@
-﻿import { z } from "zod";
+import { z } from "zod";
 import type { ASTNode } from "./ast.types.js";
 
 const baseNode = {
@@ -91,6 +91,7 @@ const listItemSchema = z.object({
   text: z.string(),
   marks: marksSchema,
   segments: segmentsSchema,
+  children: childNodesSchema.optional(),
 }).strict();
 
 const listSchema = z.object({
